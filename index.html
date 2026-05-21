@@ -1,0 +1,379 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Minimal TurboWarp Chat</title>
+    <style>
+        /* Extremely minimal styling to make it look clean and function perfectly inside a Google Sites iframe */
+        body {
+            font-family: sans-serif;
+            margin: 10px;
+            display: flex;
+            flex-direction: column;
+            height: calc(100vh - 20px);
+            overflow: hidden;
+        }
+        #chatBox {
+            flex: 1;
+            overflow-y: auto;
+            border: 1px solid #ccc;
+            padding: 10px;
+            margin-bottom: 10px;
+            background: #fafafa;
+        }
+        .input-row {
+            display: flex;
+            gap: 5px;
+            margin-bottom: 5px;
+        }
+        .input-row input {
+            flex: 1;
+            padding: 8px;
+            border: 1px solid #ccc;
+            box-sizing: border-box;
+        }
+        .message-row {
+            display: flex;
+            gap: 5px;
+        }
+        .message-row input {
+            flex: 1;
+            padding: 8px;
+            border: 1px solid #ccc;
+            box-sizing: border-box;
+        }
+        .message-row button {
+            padding: 8px 15px;
+            cursor: pointer;
+        }
+        p {
+            margin: 4px 0;
+            word-break: break-all;
+        }
+    </style>
+</head>
+<body>
+
+<div id="status" style="font-size: 12px; color: #555;">Connecting...</div>
+<div id="debugBox" style="color: gray; font-family: monospace; font-size: 10px; margin-bottom: 5px;">[Debug]: Initializing...</div>
+
+<div id="chatBox"></div>
+
+<div class="input-row">
+    <input type="text" id="usernameInput" placeholder="Username">
+    <input type="password" id="passcodeInput" placeholder="Passcode (Optional)">
+</div>
+<div class="message-row">
+    <input type="text" id="messageInput" placeholder="Type a message (or paste an image)...">
+    <button id="sendBtn" onclick="sendMessage()">Send</button>
+</div>
+
+<script>
+    const PROJECT_ID = "1322271917"; 
+    const CLOUD_SERVER = "wss://clouddata.turbowarp.org/";
+    const SCRATCH_USERNAME = "griffpatch"; 
+
+    const CHARS = " abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$%^&*()_+-=[]{}|;':\",./<>?`~";
+    let ws;
+    let lastSentValue = ""; 
+
+    // Rate limiting configurations
+    const MIN_MESSAGE_INTERVAL_MS = 2500; // Minimum delay between messages (2.5 seconds)
+    let localLastSentTime = 0;           // Tracks the local user's last send timestamp
+    const receiverLastMessageTimes = {};  // Tracks last message timestamp per user on the receiving side
+
+    function logDebug(msg) {
+        console.log(`[Debug] ${msg}`);
+        document.getElementById('debugBox').innerText = `[Debug]: ${msg}`;
+    }
+
+    // Cryptographically secure tripcode generator using SHA-256 salted with the username
+    async function generateTripcode(username, password) {
+        try {
+            const encoder = new TextEncoder();
+            
+            // Normalize the username salt to avoid subtle whitespace/case discrepancies
+            const normalizedUserSalt = username.toLowerCase().trim();
+            
+            // Salt to prevent rainbow-table brute force attacks, uniquely keyed to the username
+            const saltedPassword = password + "_" + normalizedUserSalt + "_turbowarp_salt_9832";
+            const data = encoder.encode(saltedPassword);
+            
+            // Calculate SHA-256 Hash
+            const hashBuffer = await crypto.subtle.digest('SHA-256', data);
+            
+            // Convert byte array to clean Base64
+            const hashArray = Array.from(new Uint8Array(hashBuffer));
+            const base64String = btoa(String.fromCharCode.apply(null, hashArray));
+            
+            // Format to be tripcode-safe (no symbols like +, /, or =)
+            const cleanBase64 = base64String
+                .replace(/\+/g, 'A')
+                .replace(/\//g, 'B')
+                .replace(/=/g, '');
+                
+            // Grab a high-entropy 8 character slice
+            return cleanBase64.substring(0, 8);
+        } catch (e) {
+            logDebug(`Tripcode error: ${e.message}`);
+            return "ERR_SEC";
+        }
+    }
+
+    // Parse username and passcode to generate a secure tripcode if one is entered
+    async function parseUsername(rawUsername, rawPassword) {
+        const name = rawUsername.trim() || "Anonymous";
+        const password = rawPassword;
+
+        if (!password) {
+            return name; 
+        }
+
+        // Pass the parsed username as salt to the tripcode generator
+        const tripcode = await generateTripcode(name, password);
+        return `${name} !${tripcode}`;
+    }
+
+    // XSS Protection: Converts special characters to HTML entities and filters dangerous URI schemes
+    // Note: Slashes (/) are kept unescaped to ensure URLs parse correctly for image embedding
+    function sanitizeText(str) {
+        if (!str) return "";
+        
+        let sanitized = str
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;")
+            .replace(/'/g, "&#x27;");
+
+        const dangerousSchemes = /(javascript|data|vbscript|file|onclick|onerror|onload|typescript):/gi;
+        sanitized = sanitized.replace(dangerousSchemes, "[blocked-scheme]:");
+
+        return sanitized;
+    }
+
+    function encodeText(str) {
+        let encoded = "";
+        for (let i = 0; i < str.length; i++) {
+            let index = CHARS.indexOf(str[i]);
+            if (index === -1) index = 0;
+            encoded += String(index).padStart(2, '0');
+        }
+        return encoded;
+    }
+
+    function decodeText(numStr) {
+        let decoded = "";
+        for (let i = 0; i < numStr.length; i += 2) {
+            let code = parseInt(numStr.substr(i, 2), 10);
+            if (!isNaN(code) && CHARS[code]) decoded += CHARS[code];
+        }
+        return decoded;
+    }
+
+    function appendToChat(text) {
+        if (!text.trim()) return;
+
+        // Filter out default "test: dd" message from rendering
+        if (text.trim() === "test: dd" || text.trim() === "test:dd" || text.includes("test: dd")) {
+            logDebug("Ignored default placeholder message 'test: dd'");
+            return;
+        }
+
+        // --- RECEIVER-SIDE RATE LIMIT VERIFICATION ---
+        const messageMatch = text.match(/^\[\d{2}:\d{2}\]\s+(.*?):\s*(.*)$/);
+        if (messageMatch) {
+            const senderIdentity = messageMatch[1].trim(); 
+            const nowTime = Date.now();
+
+            if (receiverLastMessageTimes[senderIdentity]) {
+                const elapsed = nowTime - receiverLastMessageTimes[senderIdentity];
+                if (elapsed < MIN_MESSAGE_INTERVAL_MS) {
+                    logDebug(`Blocked spam from "${senderIdentity}" (Receiver-side checked: ${elapsed}ms interval is too fast!)`);
+                    return; 
+                }
+            }
+            receiverLastMessageTimes[senderIdentity] = nowTime;
+        }
+        
+        const msgEl = document.createElement('p');
+        
+        // 1. First sanitize the input text safely to prevent XSS (slashes remain untouched for URLs)
+        let safeHTML = sanitizeText(text);
+
+        // 2. Identify and highlight valid 8-character tripcodes in green
+        safeHTML = safeHTML.replace(/!([A-Za-z0-9]{8})/g, '<span style="color: #2e7d32; font-weight: bold;">!$1</span>');
+
+        // 3. SECURE IMAGE/GIF EMBEDDING: Identify matching URLs and render them as images
+        const imageRegex = /(https?:\/\/[^\s"'<>\&]+?\.(?:png|jpg|jpeg|gif|webp)(?:\?[^\s"'<>\&]+)?)/gi;
+        safeHTML = safeHTML.replace(imageRegex, (match) => {
+            return `<br><img src="${match}" style="max-width: 250px; max-height: 250px; display: block; border-radius: 6px; margin-top: 5px; border: 1px solid #ddd;" alt="Shared Media" onerror="this.onerror=null; this.src='data:image/svg+xml;utf8,<svg xmlns=\'http://www.w3.org/2000/svg\' width=\'120\' height=\'40\'><rect width=\'100%\' height=\'100%\' fill=\'%23f0f0f0\'/><text x=\'10\' y=\'25\' fill=\'%23c0392b\' font-family=\'sans-serif\' font-size=\'11\'>Image failed to load</text></svg>';">`;
+        });
+
+        msgEl.innerHTML = safeHTML;
+        
+        const chatBox = document.getElementById('chatBox');
+        chatBox.appendChild(msgEl);
+        chatBox.scrollTop = chatBox.scrollHeight; 
+    }
+
+    function connectCloud() {
+        logDebug(`Connecting...`);
+        ws = new WebSocket(CLOUD_SERVER);
+
+        ws.onopen = async () => {
+            document.getElementById('status').innerText = "Connected (Live)";
+            ws.send(JSON.stringify({ 
+                method: "handshake", 
+                project_id: PROJECT_ID,
+                user: SCRATCH_USERNAME 
+            }));
+
+            // System message upon connecting
+            const currentUsername = await parseUsername(
+                document.getElementById('usernameInput').value,
+                document.getElementById('passcodeInput').value
+            );
+            appendToChat(`*** System: Joined the room as "${currentUsername}" ***`);
+        };
+
+        ws.onmessage = (event) => {
+            const lines = event.data.split('\n');
+            lines.forEach(msgStr => {
+                const trimmed = msgStr.trim();
+                if (!trimmed) return;
+                
+                try {
+                    const msg = JSON.parse(trimmed);
+                    if (msg.method === "set" && msg.name && msg.name.includes("chat")) {
+                        if (msg.value !== lastSentValue) {
+                            const incomingText = decodeText(msg.value);
+                            appendToChat(incomingText);
+                        }
+                    }
+                } catch(e) {}
+            });
+        };
+
+        ws.onclose = () => {
+            document.getElementById('status').innerText = "Disconnected. Retrying...";
+            appendToChat("*** System: Lost connection. Reconnecting... ***");
+            setTimeout(connectCloud, 1000);
+        };
+    }
+
+    async function sendMessage() {
+        // --- SENDER-SIDE RATE LIMIT CHECK ---
+        const currentTime = Date.now();
+        if (currentTime - localLastSentTime < MIN_MESSAGE_INTERVAL_MS) {
+            logDebug(`Please wait at least ${MIN_MESSAGE_INTERVAL_MS / 1000} seconds between messages!`);
+            return;
+        }
+
+        const rawUsername = document.getElementById('usernameInput').value;
+        const rawPasscode = document.getElementById('passcodeInput').value;
+        const username = await parseUsername(rawUsername, rawPasscode);
+        const messageText = document.getElementById('messageInput').value.trim();
+        if (!messageText) return;
+
+        const now = new Date();
+        const timeStr = now.toTimeString().substring(0, 5); 
+
+        const fullMessageText = `[${timeStr}] ${username}: ${messageText}`;
+        const encodedValue = encodeText(fullMessageText);
+
+        const packet = {
+            method: "set",
+            project_id: PROJECT_ID,
+            name: "\u2601 chat",
+            value: encodedValue
+        };
+
+        if (ws && ws.readyState === WebSocket.OPEN) {
+            localLastSentTime = currentTime;
+
+            lastSentValue = encodedValue; 
+            ws.send(JSON.stringify(packet) + '\n');
+            
+            appendToChat(fullMessageText);
+            document.getElementById('messageInput').value = "";
+            logDebug(`Sent: ${messageText}`);
+        } else {
+            logDebug("Error: Disconnected.");
+        }
+    }
+
+    // --- PASTE HANDLER FOR IMAGE AUTO-CONVERSION ---
+    document.getElementById('messageInput').addEventListener('paste', async (e) => {
+        const items = (e.clipboardData || e.originalEvent.clipboardData).items;
+        
+        for (const item of items) {
+            if (item.type.indexOf('image/') === 0) {
+                e.preventDefault(); // Stop default text-pasting behavior
+                const file = item.getAsFile();
+                if (file) {
+                    await uploadAndPasteImage(file);
+                }
+            }
+        }
+    });
+
+    async function uploadAndPasteImage(file) {
+        const input = document.getElementById('messageInput');
+        const sendBtn = document.getElementById('sendBtn');
+        const originalPlaceholder = input.placeholder;
+        
+        // Temporarily freeze inputs while uploading
+        input.disabled = true;
+        sendBtn.disabled = true;
+        input.placeholder = "Uploading pasted image to cloud...";
+        logDebug("Uploading pasted image...");
+
+        const formData = new FormData();
+        formData.append('file', file);
+
+        try {
+            // Upload to a free public temporary image sharing host
+            const response = await fetch('https://tmpfiles.org/api/v1/upload', {
+                method: 'POST',
+                body: formData
+            });
+
+            if (!response.ok) {
+                throw new Error(`Upload server responded with code ${response.status}`);
+            }
+
+            const result = await response.json();
+            if (result.status === "success" && result.data && result.data.url) {
+                // Convert normal view link into a direct download image URL
+                const directUrl = result.data.url.replace('https://tmpfiles.org/', 'https://tmpfiles.org/dl/');
+                
+                // Set the link as the message input value
+                const currentValue = input.value.trim();
+                input.value = currentValue ? `${currentValue} ${directUrl}` : directUrl;
+                logDebug("Image converted and linked successfully!");
+            } else {
+                throw new Error("Invalid response format from host.");
+            }
+        } catch (err) {
+            logDebug(`Upload failed: ${err.message}`);
+            appendToChat(`*** System: Failed to auto-convert pasted image (${err.message}) ***`);
+        } finally {
+            // Unfreeze inputs
+            input.disabled = false;
+            sendBtn.disabled = false;
+            input.placeholder = originalPlaceholder;
+            input.focus();
+        }
+    }
+
+    document.getElementById('messageInput').onkeypress = (e) => {
+        if (e.key === 'Enter') sendMessage();
+    };
+
+    connectCloud();
+</script>
+
+</body>
+</html>
